@@ -1,121 +1,140 @@
-import os, time, threading
+import os, time, threading, re
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="龙虎资金雷达 API", version="0.3.0")
+app = FastAPI(title="龙虎资金雷达 API", version="0.4.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 CACHE = {"industry": None, "concept": None}
 LAST_FETCH = {"industry": 0, "concept": 0}
 LOCK = threading.Lock()
-TTL = max(30, int(os.getenv("CACHE_TTL_SECONDS", "60")))
+TTL = max(60, int(os.getenv("CACHE_TTL_SECONDS", "300")))
+CONCEPT_LIMIT = max(20, min(100, int(os.getenv("THS_CONCEPT_LIMIT", "60"))))
 
 def number(value):
     try:
-        if value is None or value == "-" or value == "":
+        if value is None:
             return 0.0
-        return float(str(value).replace(",", "").replace("%", "").strip())
+        s = str(value).replace(",", "").replace("%", "").replace("亿元", "").replace("亿", "").strip()
+        if s in ("", "-", "--", "—", "None", "nan"):
+            return 0.0
+        m = re.search(r"-?\d+(?:\.\d+)?", s)
+        return float(m.group(0)) if m else 0.0
     except (TypeError, ValueError):
         return 0.0
+
+def ths_industry():
+    import akshare as ak
+    df = ak.stock_board_industry_summary_ths()
+    if df is None or df.empty:
+        raise RuntimeError("同花顺行业板块接口返回空数据")
+    rows = []
+    for _, r in df.iterrows():
+        name = str(r.get("板块", "")).strip()
+        if not name or name == "nan":
+            continue
+        rows.append({
+            "name": name, "flow": round(number(r.get("净流入")), 3),
+            "change": round(number(r.get("涨跌幅")), 3),
+            "source": "同花顺行业板块公开数据（净流入估算，亿元）"
+        })
+    if not rows:
+        raise RuntimeError("同花顺行业板块数据字段无法识别")
+    rows.sort(key=lambda x: x["flow"], reverse=True)
+    return rows
+
+def _ths_concept_one(ak, name):
+    df = ak.stock_board_concept_info_ths(symbol=name)
+    if df is None or df.empty:
+        return None
+    values = {}
+    for _, r in df.iterrows():
+        values[str(r.get("项目", "")).strip()] = r.get("值")
+    flow_key = next((k for k in values if "资金净流入" in k), None)
+    change_key = next((k for k in values if "板块涨幅" in k), None)
+    if not flow_key:
+        return None
+    return {
+        "name": name, "flow": round(number(values.get(flow_key)), 3),
+        "change": round(number(values.get(change_key)), 3) if change_key else 0.0,
+        "source": "同花顺概念板块公开数据（净流入估算，亿元）"
+    }
+
+def ths_concept():
+    import akshare as ak
+    names_df = ak.stock_board_concept_name_ths()
+    if names_df is None or names_df.empty or "name" not in names_df.columns:
+        raise RuntimeError("同花顺概念板块名称接口返回空数据")
+    names = [str(x).strip() for x in names_df["name"].tolist() if str(x).strip()]
+    names = names[:CONCEPT_LIMIT]
+    rows = []
+    errors = 0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(_ths_concept_one, ak, name): name for name in names}
+        for future in as_completed(futures, timeout=100):
+            try:
+                item = future.result()
+                if item:
+                    rows.append(item)
+            except Exception:
+                errors += 1
+    if not rows:
+        raise RuntimeError(f"同花顺概念资金接口未取得有效数据（已尝试{len(names)}个概念，失败{errors}个）")
+    rows.sort(key=lambda x: x["flow"], reverse=True)
+    return rows
 
 def fetch_eastmoney(kind):
     import requests
     board_filter = "m:90+t:2" if kind == "industry" else "m:90+t:3"
     url = "https://push2.eastmoney.com/api/qt/clist/get"
-    params = {
-        "pn": "1", "pz": "100", "po": "1", "np": "1",
-        "fltt": "2", "invt": "2", "fid": "f62",
-        "fs": board_filter,
-        "fields": "f12,f14,f2,f3,f6,f62,f184"
-    }
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
-        "Referer": "https://quote.eastmoney.com/"
-    }
-    response = requests.get(url, params=params, headers=headers, timeout=12)
+    params = {"pn":"1","pz":"100","po":"1","np":"1","fltt":"2","invt":"2","fid":"f62",
+              "fs":board_filter,"fields":"f12,f14,f2,f3,f6,f62,f184"}
+    headers = {"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+               "Referer":"https://quote.eastmoney.com/"}
+    response = requests.get(url, params=params, headers=headers, timeout=10)
     response.raise_for_status()
     payload = response.json()
-    block = payload.get("data") or {}
-    diff = block.get("diff") or []
+    diff = ((payload.get("data") or {}).get("diff") or [])
     if isinstance(diff, dict):
         diff = list(diff.values())
-
     rows = []
     for item in diff:
         name = str(item.get("f14") or "").strip()
-        if not name:
-            continue
-        # f62：平台估算的主力净流入金额，原始单位为元，换算为亿元。
-        amount = number(item.get("f62"))
-        change = number(item.get("f3"))
-        rows.append({
-            "name": name,
-            "flow": round(amount / 100000000, 3),
-            "change": round(change, 3),
-            "source": "东方财富公开行情接口（主力资金估算）"
-        })
+        if name:
+            rows.append({"name":name,"flow":round(number(item.get("f62"))/100000000,3),
+                         "change":round(number(item.get("f3")),3),
+                         "source":"东方财富公开行情接口（主力资金估算）"})
     if not rows:
         raise RuntimeError("东方财富接口未返回有效板块数据")
-    rows.sort(key=lambda x: x["flow"], reverse=True)
-    return rows
-
-def fetch_akshare_backup(kind):
-    import akshare as ak
-    sector_type = "行业资金流" if kind == "industry" else "概念资金流"
-    df = ak.stock_fund_flow_sector_rank_em(indicator="今日", sector_type=sector_type)
-    rows = []
-    for _, r in df.iterrows():
-        row = r.to_dict()
-        name = str(row.get("名称", row.get("板块名称", ""))).strip()
-        if not name or name == "nan":
-            continue
-        raw = row.get("今日主力净流入-净额", row.get("主力净流入-净额", 0))
-        amount = number(raw)
-        if abs(amount) > 100000:
-            amount /= 100000000
-        change = number(row.get("今日涨跌幅", row.get("涨跌幅", 0)))
-        rows.append({
-            "name": name, "flow": round(amount, 3), "change": round(change, 3),
-            "source": "AKShare / 东方财富资金流估算"
-        })
-    if not rows:
-        raise RuntimeError("AKShare 备用接口未返回有效数据")
-    rows.sort(key=lambda x: x["flow"], reverse=True)
+    rows.sort(key=lambda x:x["flow"], reverse=True)
     return rows
 
 def fetch_sector(kind):
     errors = []
-    for provider in (fetch_eastmoney, fetch_akshare_backup):
+    providers = (ths_industry, fetch_eastmoney) if kind == "industry" else (ths_concept, fetch_eastmoney)
+    for provider in providers:
         try:
-            return provider(kind)
+            return provider()
         except Exception as exc:
-            errors.append(f"{provider.__name__}: {type(exc).__name__}: {exc}")
+            errors.append(f"{provider.__name__}: {type(exc).__name__}: {str(exc)[:240]}")
     raise RuntimeError("；".join(errors))
 
 def make_alerts(rows):
     alerts = []
     for x in rows:
         if x["flow"] >= 10:
-            alerts.append({
-                "level": "in", "title": "较大净流入",
-                "message": f'{x["name"]} 主力净流入估算约 {x["flow"]:.2f} 亿元。'
-            })
+            alerts.append({"level":"in","title":"较大净流入","message":f'{x["name"]} 主力净流入估算约 {x["flow"]:.2f} 亿元。'})
         elif x["flow"] <= -10:
-            alerts.append({
-                "level": "out", "title": "较大净流出",
-                "message": f'{x["name"]} 主力净流出估算约 {abs(x["flow"]):.2f} 亿元。'
-            })
+            alerts.append({"level":"out","title":"较大净流出","message":f'{x["name"]} 主力净流出估算约 {abs(x["flow"]):.2f} 亿元。'})
     return alerts[:20]
 
 @app.get("/api/health")
 def health():
-    return {
-        "ok": True, "service": "longhu-radar",
-        "time": datetime.now(timezone.utc).isoformat()
-    }
+    return {"ok":True,"service":"longhu-radar","version":app.version,"time":datetime.now(timezone.utc).isoformat()}
 
 @app.get("/api/sectors")
 def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
@@ -139,21 +158,12 @@ def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
                     if cached:
                         rows, mode = cached, "stale"
                     else:
-                        return {
-                            "mode": "unavailable",
-                            "source": "东方财富 / AKShare",
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                            "data": [], "alerts": [], "error": str(exc)
-                        }
-
-    return {
-        "mode": mode,
-        "source": "东方财富公开行情接口（AKShare备用）",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "data": rows,
-        "alerts": make_alerts(rows),
-        "disclaimer": "主力净流入为行情平台按成交规则估算的数据，并非交易所公布的真实账户资金；板块之间可能重叠，仅供参考。"
-    }
+                        return {"mode":"unavailable","source":"同花顺（主）/ 东方财富（备用）",
+                                "updated_at":datetime.now(timezone.utc).isoformat(),
+                                "data":[],"alerts":[],"error":str(exc)}
+    return {"mode":mode,"source":rows[0].get("source","公开行情数据") if rows else "无",
+            "updated_at":datetime.now(timezone.utc).isoformat(),"data":rows,"alerts":make_alerts(rows),
+            "disclaimer":"板块资金净流入为行情平台按成交规则估算的数据，并非交易所公布的真实账户资金；概念板块本次最多抓取配置数量，板块之间可能重叠，仅供参考。"}
 
 @app.get("/")
 def home():
