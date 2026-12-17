@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101827">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="style.css">
+<title>龙虎资金雷达</title>
+</head>
+<body>
+<header class="top">
+  <div><div class="brand">龙虎资金雷达</div><div class="sub">A股板块资金监控 · 手机版</div></div>
+  <span class="status">演示数据</span>
+</header>
+<main>
+  <section class="market">
+    <div class="market-head"><span>市场概览</span><small id="updated">更新时间：--</small></div>
+    <div class="market-grid">
+      <div><small>监控板块</small><strong id="sectorCount">8</strong></div>
+      <div><small>净流入板块</small><strong class="up" id="inCount">5</strong></div>
+      <div><small>净流出板块</small><strong class="down" id="outCount">3</strong></div>
+    </div>
+  </section>
+  <section class="toolbar">
+    <div class="tabs">
+      <button class="tab active" data-filter="all">全部</button>
+      <button class="tab" data-filter="in">资金流入</button>
+      <button class="tab" data-filter="out">资金流出</button>
+    </div>
+    <button id="refresh" class="refresh">刷新</button>
+  </section>
+  <section class="card">
+    <div class="card-title"><span>板块资金排行</span><small>按净流入排序</small></div>
+    <div id="sectorList"></div>
+  </section>
+  <section class="card">
+    <div class="card-title"><span>异动提醒</span><small>本地演示规则</small></div>
+    <div id="alerts" class="alerts"></div>
+  </section>
+  <section class="card note">
+    <b>数据说明</b>
+    <p>当前版本是可安装的手机网页原型，页面使用模拟数据演示交互，不代表真实行情或真实资金流。接入正式数据服务后，才会显示真实来源、更新时间和数据口径。</p>
+  </section>
+</main>
+<nav class="bottom">
+  <div class="navitem selected">📊<span>资金雷达</span></div>
+  <div class="navitem">🚨<span>异动预警</span></div>
+  <div class="navitem">📈<span>趋势分析</span></div>
+  <div class="navitem">⚙️<span>设置</span></div>
+</nav>
+<script src="app.js"></script>
+</body>
+</html>

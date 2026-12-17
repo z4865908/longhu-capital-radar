@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: longhu-funds-radar
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: CACHE_TTL_SECONDS
+        value: "90"
