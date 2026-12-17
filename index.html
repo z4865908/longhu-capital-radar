@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html ="zlangh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -10,44 +10,72 @@
 </head>
 <body>
 <header class="top">
-  <div><div class="brand">龙虎资金雷达</div><div class="sub">A股板块资金监控 · 手机版</div></div>
-  <span class="status">演示数据</span>
+ <div><div class="brand">龙虎资金雷达</div><div class="sub">A股板块资金监控 · 手机版</div></div>
+ <span class="status">演示数据</span>
 </header>
 <main>
+ <section id="page-radar" class="page active">
   <section class="market">
-    <div class="market-head"><span>市场概览</span><small id="updated">更新时间：--</small></div>
-    <div class="market-grid">
-      <div><small>监控板块</small><strong id="sectorCount">8</strong></div>
-      <div><small>净流入板块</small><strong class="up" id="inCount">5</strong></div>
-      <div><small>净流出板块</small><strong class="down" id="outCount">3</strong></div>
-    </div>
+   <div class="market-head"><span>市场概览</span><small id="updated">更新时间：--</small></div>
+   <div class="market-grid">
+    <div><small>监控板块</small><strong id="sectorCount">--</strong></div>
+    <div><small>净流入板块</small><strong class="up" id="inCount">--</strong></div>
+    <div><small>净流出板块</small><strong class="down" id="outCount">--</strong></div>
+   </div>
   </section>
   <section class="toolbar">
-    <div class="tabs">
-      <button class="tab active" data-filter="all">全部</button>
-      <button class="tab" data-filter="in">资金流入</button>
-      <button class="tab" data-filter="out">资金流出</button>
-    </div>
-    <button id="refresh" class="refresh">刷新</button>
+   <div class="tabs">
+    <button class="tab active" data-filter="all">全部</button>
+    <button class="tab" data-filter="in">资金流入</button>
+    <button class="tab" data-filter="out">资金流出</button>
+   </div>
+   <button id="refresh" class="refresh">刷新</button>
   </section>
   <section class="card">
-    <div class="card-title"><span>板块资金排行</span><small>按净流入排序</small></div>
-    <div id="sectorList"></div>
-  </section>
-  <section class="card">
-    <div class="card-title"><span>异动提醒</span><small>本地演示规则</small></div>
-    <div id="alerts" class="alerts"></div>
+   <div class="card-title"><span>板块资金排行</span><small>按净流入排序</small></div>
+   <div id="sectorList"></div>
   </section>
   <section class="card note">
-    <b>数据说明</b>
-    <p>当前版本是可安装的手机网页原型，页面使用模拟数据演示交互，不代表真实行情或真实资金流。接入正式数据服务后，才会显示真实来源、更新时间和数据口径。</p>
+   <b>数据说明</b><p id="dataDisclaimer">正在读取数据状态…</p>
   </section>
+ </section>
+ <section id="page-alerts" class="page">
+  <section class="card">
+   <div class="card-title"><span>资金异动预警</span><small>按当前数据快照判断</small></div>
+   <p class="hint" id="alertDataState">正在读取数据状态…</p>
+   <div id="alertList" class="alerts"></div>
+  </section>
+  <section class="card note"><b>预警规则说明</b><p>当前规则标记单次快照中主力净流入或净流出绝对值达到10亿元的板块。它不是买卖信号，也不代表连续多日资金流向。</p></section>
+ </section>
+ <section id="page-trend" class="page">
+  <section class="card">
+   <div class="card-title"><span>板块资金强弱</span><small>当前快照排序</small></div>
+   <div id="trendList"></div>
+   <p class="hint" id="trendNote">等待数据…</p>
+  </section>
+ </section>
+ <section id="page-settings" class="page">
+  <section class="card settings">
+   <div class="card-title"><span>监控设置</span><small>保存在本机浏览器</small></div>
+   <label>自动刷新频率
+    <select id="refreshSelect"><option value="30">每30秒</option><option value="60">每60秒</option><option value="120">每120秒</option></select>
+   </label>
+   <label>板块数据类型
+    <select id="typeSelect"><option value="industry">行业板块</option><option value="concept">概念板块</option></select>
+   </label>
+   <div class="setting-row"><span>数据接口状态</span><b id="settingStatus">检查中…</b></div>
+   <div class="setting-row"><span>数据来源</span><b id="sourceInfo">检查中…</b></div>
+   <button id="refreshNow" class="wide-btn">立即刷新数据</button>
+   <button id="clearLocal" class="wide-btn secondary">恢复默认设置</button>
+   <p class="hint" id="settingSaved">设置修改后自动保存。</p>
+  </section>
+ </section>
 </main>
-<nav class="bottom">
-  <div class="navitem selected">📊<span>资金雷达</span></div>
-  <div class="navitem">🚨<span>异动预警</span></div>
-  <div class="navitem">📈<span>趋势分析</span></div>
-  <div class="navitem">⚙️<span>设置</span></div>
+<nav class="bottom" aria-label="主导航">
+ <button class="navitem selected" data-page="radar" type="button">📊<span>资金雷达</span></button>
+ <button class="navitem" data-page="alerts" type="button">🚨<span>异动预警</span></button>
+ <button class="navitem" data-page="trend" type="button">📈<span>趋势分析</span></button>
+ <button class="navitem" data-page="settings" type="button">⚙️<span>设置</span></button>
 </nav>
 <script src="app.js"></script>
 </body>
