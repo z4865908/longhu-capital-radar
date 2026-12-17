@@ -9,7 +9,7 @@ const demo=[
  {name:"房地产",flow:-7.1,change:-1.4,source:"演示数据"},
  {name:"光伏设备",flow:-9.2,change:-2.1,source:"演示数据"}
 ];
-let data=demo, filter="all", mode="unavailable", sourceText="尚未连接", refreshTimer=null;
+let data=demo, filter="all", mode="unavailable", sourceText="尚未连接", refreshTimer=null, analysisData=[];
 const $=id=>document.getElementById(id);
 const fmt=n=>(Number(n)>0?"+":"")+Number(n||0).toFixed(2)+"亿元";
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -35,7 +35,8 @@ function render(){
 function buildAlerts(){
  const fromApi=window.apiAlerts||[];
  const local=data.filter(x=>Math.abs(Number(x.flow))>=10).map(x=>({level:x.flow>0?"in":"out",title:x.flow>0?"较大净流入":"较大净流出",message:x.name+" 当前主力净流入估算 "+fmt(x.flow)+"，请结合行情和后续数据观察。"}));
- return fromApi.length?fromApi:local;
+ const streaks=analysisData.filter(x=>Number(x.streak_count)>=3 && ["inflow","outflow"].includes(x.streak_direction)).map(x=>({level:x.streak_direction==="inflow"?"in":"out",title:x.streak_direction==="inflow"?"连续净流入":"连续净流出",message:x.name+" 已连续 "+x.streak_count+" 次记录为"+(x.streak_direction==="inflow"?"净流入":"净流出")+"，历史样本 "+x.history_count+" 条。"}));
+ return [...fromApi,...local,...streaks].filter((a,i,arr)=>arr.findIndex(b=>b.title===a.title&&b.message===a.message)===i).slice(0,30);
 }
 function renderAlerts(){
  const alerts=buildAlerts();
@@ -43,9 +44,13 @@ function renderAlerts(){
  $("alertDataState").textContent=mode==="live"?"当前为接口实时返回数据":mode==="cache"?"当前为接口缓存数据":mode==="stale"?"当前为上次成功缓存数据":"当前为演示数据，不能用于交易判断";
 }
 function renderTrend(){
- const sorted=data.slice().sort((a,b)=>Number(b.flow)-Number(a.flow));
- $("trendList").innerHTML=sorted.map(x=>'<div class="trend-row"><div class="trend-head"><b>'+esc(x.name)+'</b><strong class="'+(x.flow>0?'up':'down')+'">'+fmt(x.flow)+'</strong></div><div class="bar"><span style="width:'+Math.min(100,Math.abs(Number(x.flow)||0)/20*100)+'%;background:'+(x.flow>0?'#f87171':'#34d399')+'"></span></div></div>').join("")||'<div class="empty">暂无数据</div>';
- $("trendNote").textContent=mode==="unavailable"?"演示数据：仅用于查看页面交互。":"当前展示的是本次接口快照的资金强弱分布，不是历史走势图；后端尚未保存多日/分钟级历史序列。";
+ const sorted=(analysisData.length?analysisData:data).slice().sort((a,b)=>Number(b.score||0)-Number(a.score||0));
+ $("trendList").innerHTML=sorted.map(x=>{
+  const streak=x.streak_count!==null&&x.streak_count!==undefined?"连续"+x.streak_count+"次"+(x.streak_direction==="inflow"?"流入":x.streak_direction==="outflow"?"流出":"持平"):"历史积累中";
+  const score=x.score??"—";
+  return '<div class="trend-row"><div class="trend-head"><b>'+esc(x.name)+'</b><strong class="'+(Number(x.flow)>0?'up':'down')+'">评分 '+score+' · '+fmt(x.flow)+'</strong></div><div class="meta">'+streak+' · 历史快照 '+(x.history_count??0)+' 条</div><div class="bar"><span style="width:'+Math.min(100,Number(score)||0)+'%;background:'+(Number(score)>=65?'#f87171':'#60a5fa')+'"></span></div><div class="meta">'+esc((x.signals||[]).join(" · ")||"暂无明确异动信号")+'</div></div>';
+ }).join("")||'<div class="empty">暂无数据</div>';
+ $("trendNote").textContent=analysisData.length?"板块评分综合单次资金、涨跌方向及历史连续性；历史不足3次独立快照时不会判定连续流入/流出。":"分析接口暂不可用，当前仅展示原始快照排序。";
 }
 function renderSettings(){
  $("refreshSelect").value=localStorage.getItem("refreshSeconds")||"60";
@@ -62,12 +67,13 @@ async function loadData(){
   const j=await r.json();
   if(!Array.isArray(j.data)||!j.data.length||j.mode==="unavailable") throw new Error(j.error||"接口暂无可用数据");
   data=j.data; mode=j.mode||"live"; sourceText=j.source||"数据源未标注"; window.apiAlerts=j.alerts||[];
+  try{const ar=await fetch("/api/analysis?type="+encodeURIComponent(type),{cache:"no-store"});const aj=await ar.json();analysisData=Array.isArray(aj.data)?aj.data:[];}catch(_){analysisData=[];}
   document.querySelector(".status").textContent=mode==="live"?"数据已接入":mode==="stale"?"缓存数据":"数据已接入";
   document.querySelector(".status").className="status good";
   $("updated").textContent="更新时间："+(j.updated_at?new Date(j.updated_at).toLocaleString("zh-CN"):"未知")+" · "+sourceText;
   $("dataDisclaimer").textContent=j.disclaimer||"资金流数据为第三方平台估算值，不等于真实主力账户流水。";
  }catch(e){
-  data=demo; mode="unavailable"; window.apiAlerts=[];
+  data=demo; mode="unavailable"; window.apiAlerts=[]; analysisData=[];
   sourceText="真实数据服务未连接";
   document.querySelector(".status").textContent="演示数据";
   document.querySelector(".status").className="status";
