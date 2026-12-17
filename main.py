@@ -4,9 +4,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from fastapi.middleware.cors import CORSMiddleware
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 app = FastAPI(title="龙虎资金雷达 API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -19,6 +22,13 @@ CONCEPT_LIMIT = max(20, min(100, int(os.getenv("THS_CONCEPT_LIMIT", "60"))))
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "longhu_history.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+USE_POSTGRES = bool(DATABASE_URL)
+
+def pg_conn():
+    if not USE_POSTGRES:
+        raise RuntimeError("DATABASE_URL 未配置，无法连接 Neon PostgreSQL")
+    return psycopg.connect(DATABASE_URL, connect_timeout=10, row_factory=dict_row)
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -45,10 +55,27 @@ def init_db():
 init_db()
 
 def save_snapshot(kind, rows):
-    """仅在上游本次真实获取成功（mode=live）时调用；cache/stale 不重复记为新行情。"""
-    stamp = now_iso()
+    """仅在本次真实获取成功时保存；使用 Neon PostgreSQL 持久化。"""
+    stamp = datetime.now(timezone.utc)
+    trading_date = stamp.date()
+    if USE_POSTGRES:
+        values = [(kind, str(x.get("name","")), float(x.get("flow",0) or 0),
+                   float(x.get("change",0) or 0), str(x.get("source","")), stamp,
+                   trading_date, Jsonb(x)) for x in rows if x.get("name")]
+        if values:
+            with pg_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """INSERT INTO capital_flow_snapshots
+                        (category_type,name,flow,change_pct,source,captured_at,trading_date,raw_data)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (category_type,name,captured_at) DO NOTHING""",
+                        values
+                    )
+                    cur.execute("DELETE FROM capital_flow_snapshots WHERE captured_at < now() - interval '30 days'")
+        return stamp.isoformat()
     values = [(kind, str(x.get("name","")), float(x.get("flow",0) or 0),
-               float(x.get("change",0) or 0), str(x.get("source","")), stamp)
+               float(x.get("change",0) or 0), str(x.get("source","")), stamp.isoformat())
               for x in rows if x.get("name")]
     if values:
         with db_conn() as conn:
@@ -56,9 +83,27 @@ def save_snapshot(kind, rows):
                 "INSERT INTO sector_snapshots(kind,name,flow,change,source,captured_at) VALUES(?,?,?,?,?,?)",
                 values
             )
-    return stamp
+    return stamp.isoformat()
 
 def history_rows(kind, name=None, limit=12):
+    if USE_POSTGRES:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                if name:
+                    cur.execute(
+                        """SELECT name,flow,change_pct AS change,source,captured_at
+                        FROM capital_flow_snapshots WHERE category_type=%s AND name=%s
+                        ORDER BY captured_at DESC,id DESC LIMIT %s""",
+                        (kind, name, limit)
+                    )
+                else:
+                    cur.execute(
+                        """SELECT name,flow,change_pct AS change,source,captured_at
+                        FROM capital_flow_snapshots WHERE category_type=%s
+                        ORDER BY captured_at DESC,id DESC LIMIT %s""",
+                        (kind, limit)
+                    )
+                return cur.fetchall()
     with db_conn() as conn:
         if name:
             rows = conn.execute(
@@ -229,11 +274,18 @@ def build_analysis(kind, rows):
 
 @app.get("/api/health")
 def health():
+    if USE_POSTGRES:
+        with pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS n, MAX(captured_at) AS latest FROM capital_flow_snapshots")
+                stats = cur.fetchone()
+        return {"ok":True,"service":"longhu-radar","version":app.version,"time":now_iso(),
+                "database":"Neon PostgreSQL","history_records":stats["n"],"latest_snapshot":stats["latest"]}
     with db_conn() as conn:
         count = conn.execute("SELECT COUNT(*) FROM sector_snapshots").fetchone()[0]
     return {"ok":True,"service":"longhu-radar","version":app.version,"time":now_iso(),
-            "history_records":count,"database_path":DB_PATH,
-            "storage_note":"若未挂载 Render Persistent Disk，容器重建/重新部署后本地 SQLite 历史可能丢失。"}
+            "database":"SQLite fallback","history_records":count,"database_path":DB_PATH,
+            "storage_note":"当前使用本地 SQLite，容器重建后历史可能丢失。"}
 
 @app.get("/api/sectors")
 def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
