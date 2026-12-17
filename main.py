@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from fastapi.middleware.cors import CORSMiddleware
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 app = FastAPI(title="龙虎资金雷达 API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
@@ -223,6 +223,30 @@ def fetch_sector(kind):
             errors.append(f"{provider.__name__}: {type(exc).__name__}: {str(exc)[:240]}")
     raise RuntimeError("；".join(errors))
 
+COLLECTOR_INTERVAL = max(300, int(os.getenv("COLLECTOR_INTERVAL_SECONDS", "900")))
+
+def collector_loop():
+    """服务运行期间每15分钟主动采集行业/概念快照，减少依赖用户手动刷新。"""
+    while True:
+        for kind in ("industry", "concept"):
+            try:
+                with LOCK:
+                    rows = fetch_sector(kind)
+                    CACHE[kind] = rows
+                    LAST_FETCH[kind] = time.time()
+                    try:
+                        save_snapshot(kind, rows)
+                    except Exception as db_exc:
+                        print(f"[collector] {kind} history save failed: {type(db_exc).__name__}: {db_exc}", flush=True)
+            except Exception as exc:
+                print(f"[collector] {kind} fetch failed: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(COLLECTOR_INTERVAL)
+
+@app.on_event("startup")
+def start_collector():
+    worker = threading.Thread(target=collector_loop, name="capital-flow-collector", daemon=True)
+    worker.start()
+
 def make_alerts(rows):
     alerts = []
     for x in rows:
@@ -291,6 +315,7 @@ def health():
 def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
     now = time.time()
     cached = CACHE[type]
+    history_saved = False
     if cached and now - LAST_FETCH[type] < TTL:
         rows, mode = cached, "cache"
     else:
@@ -305,7 +330,11 @@ def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
                     CACHE[type] = rows
                     LAST_FETCH[type] = time.time()
                     mode = "live"
-                    save_snapshot(type, rows)
+                    try:
+                        save_snapshot(type, rows)
+                        history_saved = True
+                    except Exception as db_exc:
+                        print(f"[api] {type} history save failed: {type(db_exc).__name__}: {db_exc}", flush=True)
                 except Exception as exc:
                     if cached:
                         rows, mode = cached, "stale"
@@ -315,7 +344,7 @@ def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
     return {"mode":mode,"source":rows[0].get("source","公开行情数据") if rows else "无",
             "updated_at":now_iso(),"data":rows,"alerts":make_alerts(rows),
             "disclaimer":"板块资金净流入为行情平台按成交规则估算的数据，并非交易所公布的真实账户资金；概念板块本次最多抓取配置数量，板块之间可能重叠，仅供参考。",
-            "history_saved": mode == "live"}
+            "history_saved": history_saved}
 
 @app.get("/api/analysis")
 def analysis(type: str = Query("industry", pattern="^(industry|concept)$")):
