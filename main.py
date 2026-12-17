@@ -9,13 +9,15 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from fastapi.middleware.cors import CORSMiddleware
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 app = FastAPI(title="龙虎资金雷达 API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 CACHE = {"industry": None, "concept": None}
 LAST_FETCH = {"industry": 0, "concept": 0}
 LOCK = threading.Lock()
+RESONANCE_LOCK = threading.Lock()
+RESONANCE_CACHE = {"industry": {"at": 0, "data": None}, "concept": {"at": 0, "data": None}}
 TTL = max(60, int(os.getenv("CACHE_TTL_SECONDS", "300")))
 CONCEPT_LIMIT = max(20, min(100, int(os.getenv("THS_CONCEPT_LIMIT", "60"))))
 # Render 持久磁盘挂载到 /var/data 后，设置 DATA_DIR=/var/data。
@@ -359,6 +361,92 @@ def analysis(type: str = Query("industry", pattern="^(industry|concept)$")):
         return {"mode":"unavailable","type":type,"data":[],"message":"当前没有可分析的真实行情数据。"}
     return {"mode":mode,"type":type,"data":build_analysis(type, rows),
             "message":"评分为规则化观察指标，不是收益预测或买卖建议。历史不足3次真实快照的板块会显示“历史积累中”。"}
+
+def build_resonance(kind, sector_limit=5, stock_limit=20):
+    """把资金净流入靠前的板块与全市场个股主力净流入排名做交集。"""
+    cached = RESONANCE_CACHE[kind]
+    if cached["data"] and time.time() - cached["at"] < 900:
+        return {**cached["data"], "mode": "cache"}
+    with RESONANCE_LOCK:
+        cached = RESONANCE_CACHE[kind]
+        if cached["data"] and time.time() - cached["at"] < 900:
+            return {**cached["data"], "mode": "cache"}
+        import akshare as ak
+        boards = CACHE[kind]
+        if not boards:
+            boards = fetch_sector(kind)
+            CACHE[kind] = boards
+            LAST_FETCH[kind] = time.time()
+        leaders = [x for x in sorted(boards, key=lambda x: float(x.get("flow", 0)), reverse=True)
+                   if float(x.get("flow", 0)) > 0][:sector_limit]
+        if not leaders:
+            return {"mode":"live","type":kind,"data":[],"message":"当前没有净流入为正的板块，暂不生成共振名单。"}
+        rank_fn = getattr(ak, "stock_fund_flow_individual_rank_em", None)
+        if rank_fn is None:
+            rank_fn = getattr(ak, "stock_individual_fund_flow_rank", None)
+        if rank_fn is None:
+            raise RuntimeError("当前 AkShare 版本没有可用的个股主力资金排名接口")
+        rank_df = rank_fn(indicator="今日")
+        if rank_df is None or rank_df.empty:
+            raise RuntimeError("个股主力资金排名接口未返回数据")
+        columns = list(rank_df.columns)
+        code_col = next((x for x in columns if str(x) in ("代码","股票代码","证券代码")), None)
+        name_col = next((x for x in columns if str(x) in ("名称","股票名称","证券名称")), None)
+        flow_col = next((x for x in columns if "主力净流入" in str(x) and "净额" in str(x)), None)
+        if flow_col is None:
+            flow_col = next((x for x in columns if "主力净流入" in str(x)), None)
+        change_col = next((x for x in columns if "涨跌幅" in str(x)), None)
+        if not code_col or not name_col or not flow_col:
+            raise RuntimeError("个股资金排名字段发生变化，暂时无法安全匹配")
+        stock_map = {}
+        for _, row in rank_df.iterrows():
+            code = str(row.get(code_col, "")).strip().split(".")[0].zfill(6)
+            if not code or code == "000nan":
+                continue
+            flow_yi = number(row.get(flow_col)) / 100000000
+            if flow_yi <= 0:
+                continue
+            stock_map[code] = {"code":code,"name":str(row.get(name_col,"")).strip(),
+                               "flow":round(flow_yi,3),
+                               "change":round(number(row.get(change_col)),3) if change_col else 0.0}
+        def get_components(board_name):
+            fn = ak.stock_board_industry_cons_em if kind == "industry" else ak.stock_board_concept_cons_em
+            df = fn(symbol=board_name)
+            if df is None or df.empty:
+                return board_name, set()
+            code_key = next((x for x in df.columns if str(x) in ("代码","股票代码","证券代码")), None)
+            if not code_key:
+                return board_name, set()
+            return board_name, {str(x).strip().split(".")[0].zfill(6) for x in df[code_key].tolist() if str(x).strip()}
+        components = {}
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(get_components, x["name"]) for x in leaders]
+            for future in as_completed(futures, timeout=75):
+                try:
+                    name, codes = future.result()
+                    components[name] = codes
+                except Exception as exc:
+                    print(f"[resonance] constituent fetch failed: {type(exc).__name__}: {exc}", flush=True)
+        result = []
+        for board in leaders:
+            matches = [stock_map[code] for code in components.get(board["name"], set()) if code in stock_map]
+            matches.sort(key=lambda x:x["flow"], reverse=True)
+            result.append({"sector":board["name"],"sector_flow":board["flow"],
+                           "sector_change":board["change"],"stock_count":len(matches),
+                           "stocks":matches[:stock_limit]})
+        payload = {"type":kind,"data":result,"source":"板块成分股与东方财富个股主力资金排名交集（估算）",
+                   "captured_at":now_iso(),
+                   "disclaimer":"只展示板块净流入为正且成分股主力资金净流入为正的交集；个股资金为第三方估算值，非真实账户流水。"}
+        RESONANCE_CACHE[kind] = {"at":time.time(),"data":payload}
+        return {**payload,"mode":"live"}
+
+@app.get("/api/resonance")
+def resonance(type: str = Query("industry", pattern="^(industry|concept)$")):
+    try:
+        return build_resonance(type)
+    except Exception as exc:
+        return {"mode":"unavailable","type":type,"data":[],
+                "message":"当前无法可靠生成板块与个股共振名单："+str(exc)[:240]}
 
 @app.get("/api/history")
 def history(type: str = Query("industry", pattern="^(industry|concept)$"),
