@@ -1,12 +1,13 @@
-import os, time, threading, re
+import os, time, threading, re, sqlite3
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="龙虎资金雷达 API", version="0.4.0")
+APP_VERSION = "0.5.0"
+app = FastAPI(title="龙虎资金雷达 API", version=APP_VERSION)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 CACHE = {"industry": None, "concept": None}
@@ -14,6 +15,62 @@ LAST_FETCH = {"industry": 0, "concept": 0}
 LOCK = threading.Lock()
 TTL = max(60, int(os.getenv("CACHE_TTL_SECONDS", "300")))
 CONCEPT_LIMIT = max(20, min(100, int(os.getenv("THS_CONCEPT_LIMIT", "60"))))
+# Render 持久磁盘挂载到 /var/data 后，设置 DATA_DIR=/var/data。
+DATA_DIR = os.getenv("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "longhu_history.db")
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def db_conn():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with db_conn() as conn:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS sector_snapshots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          name TEXT NOT NULL,
+          flow REAL NOT NULL,
+          change REAL NOT NULL,
+          source TEXT,
+          captured_at TEXT NOT NULL
+        )""")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_kind_name_time ON sector_snapshots(kind,name,captured_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_time ON sector_snapshots(captured_at)")
+init_db()
+
+def save_snapshot(kind, rows):
+    """仅在上游本次真实获取成功（mode=live）时调用；cache/stale 不重复记为新行情。"""
+    stamp = now_iso()
+    values = [(kind, str(x.get("name","")), float(x.get("flow",0) or 0),
+               float(x.get("change",0) or 0), str(x.get("source","")), stamp)
+              for x in rows if x.get("name")]
+    if values:
+        with db_conn() as conn:
+            conn.executemany(
+                "INSERT INTO sector_snapshots(kind,name,flow,change,source,captured_at) VALUES(?,?,?,?,?,?)",
+                values
+            )
+    return stamp
+
+def history_rows(kind, name=None, limit=12):
+    with db_conn() as conn:
+        if name:
+            rows = conn.execute(
+                "SELECT name,flow,change,source,captured_at FROM sector_snapshots WHERE kind=? AND name=? ORDER BY id DESC LIMIT ?",
+                (kind, name, limit)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT name,flow,change,source,captured_at FROM sector_snapshots WHERE kind=? ORDER BY id DESC LIMIT ?",
+                (kind, limit)
+            ).fetchall()
+    return [dict(x) for x in rows]
 
 def number(value):
     try:
@@ -37,11 +94,9 @@ def ths_industry():
         name = str(r.get("板块", "")).strip()
         if not name or name == "nan":
             continue
-        rows.append({
-            "name": name, "flow": round(number(r.get("净流入")), 3),
-            "change": round(number(r.get("涨跌幅")), 3),
-            "source": "同花顺行业板块公开数据（净流入估算，亿元）"
-        })
+        rows.append({"name": name, "flow": round(number(r.get("净流入")), 3),
+                     "change": round(number(r.get("涨跌幅")), 3),
+                     "source": "同花顺行业板块公开数据（净流入估算，亿元）"})
     if not rows:
         raise RuntimeError("同花顺行业板块数据字段无法识别")
     rows.sort(key=lambda x: x["flow"], reverse=True)
@@ -58,11 +113,9 @@ def _ths_concept_one(ak, name):
     change_key = next((k for k in values if "板块涨幅" in k), None)
     if not flow_key:
         return None
-    return {
-        "name": name, "flow": round(number(values.get(flow_key)), 3),
-        "change": round(number(values.get(change_key)), 3) if change_key else 0.0,
-        "source": "同花顺概念板块公开数据（净流入估算，亿元）"
-    }
+    return {"name": name, "flow": round(number(values.get(flow_key)), 3),
+            "change": round(number(values.get(change_key)), 3) if change_key else 0.0,
+            "source": "同花顺概念板块公开数据（净流入估算，亿元）"}
 
 def ths_concept():
     import akshare as ak
@@ -71,17 +124,19 @@ def ths_concept():
         raise RuntimeError("同花顺概念板块名称接口返回空数据")
     names = [str(x).strip() for x in names_df["name"].tolist() if str(x).strip()]
     names = names[:CONCEPT_LIMIT]
-    rows = []
-    errors = 0
+    rows, errors = [], 0
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {pool.submit(_ths_concept_one, ak, name): name for name in names}
-        for future in as_completed(futures, timeout=100):
-            try:
-                item = future.result()
-                if item:
-                    rows.append(item)
-            except Exception:
-                errors += 1
+        try:
+            for future in as_completed(futures, timeout=100):
+                try:
+                    item = future.result()
+                    if item:
+                        rows.append(item)
+                except Exception:
+                    errors += 1
+        except TimeoutError:
+            errors += len([f for f in futures if not f.done()])
     if not rows:
         raise RuntimeError(f"同花顺概念资金接口未取得有效数据（已尝试{len(names)}个概念，失败{errors}个）")
     rows.sort(key=lambda x: x["flow"], reverse=True)
@@ -132,9 +187,53 @@ def make_alerts(rows):
             alerts.append({"level":"out","title":"较大净流出","message":f'{x["name"]} 主力净流出估算约 {abs(x["flow"]):.2f} 亿元。'})
     return alerts[:20]
 
+def build_analysis(kind, rows):
+    result = []
+    for item in rows:
+        hist = history_rows(kind, item["name"], 8)
+        # 历史查询按时间倒序。仅用至少3条真实独立快照判断连续性。
+        flows = [float(x["flow"]) for x in hist]
+        enough = len(flows) >= 3
+        streak = 0
+        direction = "insufficient_history"
+        if enough:
+            sign = 1 if flows[0] > 0 else (-1 if flows[0] < 0 else 0)
+            direction = "inflow" if sign > 0 else ("outflow" if sign < 0 else "flat")
+            if sign:
+                for value in flows:
+                    if (value > 0 and sign > 0) or (value < 0 and sign < 0):
+                        streak += 1
+                    else:
+                        break
+        flow = float(item.get("flow", 0) or 0)
+        change = float(item.get("change", 0) or 0)
+        signals = []
+        if flow >= 10:
+            signals.append("单次大额净流入")
+        elif flow <= -10:
+            signals.append("单次大额净流出")
+        if enough and streak >= 3 and direction == "inflow":
+            signals.append("连续3次及以上净流入")
+        elif enough and streak >= 3 and direction == "outflow":
+            signals.append("连续3次及以上净流出")
+        if flow > 0 and change > 0:
+            signals.append("资金与涨幅同向")
+        score = min(100, max(0, round(35 + min(abs(flow), 20) * 1.5 + (10 if flow > 0 and change > 0 else 0)
+                                                   + (10 if enough and streak >= 3 and direction == "inflow" else 0))))
+        result.append({**item, "history_count":len(hist), "history_status":"ready" if enough else "insufficient_history",
+                       "streak_direction":direction, "streak_count":streak if enough else None,
+                       "score":score, "signals":signals,
+                       "analysis_note":"连续性基于本服务实际保存的独立成功快照；历史不足3条时不判断连续流入/流出。"})
+    result.sort(key=lambda x:(x["score"], x["flow"]), reverse=True)
+    return result
+
 @app.get("/api/health")
 def health():
-    return {"ok":True,"service":"longhu-radar","version":app.version,"time":datetime.now(timezone.utc).isoformat()}
+    with db_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM sector_snapshots").fetchone()[0]
+    return {"ok":True,"service":"longhu-radar","version":app.version,"time":now_iso(),
+            "history_records":count,"database_path":DB_PATH,
+            "storage_note":"若未挂载 Render Persistent Disk，容器重建/重新部署后本地 SQLite 历史可能丢失。"}
 
 @app.get("/api/sectors")
 def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
@@ -154,16 +253,39 @@ def sectors(type: str = Query("industry", pattern="^(industry|concept)$")):
                     CACHE[type] = rows
                     LAST_FETCH[type] = time.time()
                     mode = "live"
+                    save_snapshot(type, rows)
                 except Exception as exc:
                     if cached:
                         rows, mode = cached, "stale"
                     else:
                         return {"mode":"unavailable","source":"同花顺（主）/ 东方财富（备用）",
-                                "updated_at":datetime.now(timezone.utc).isoformat(),
-                                "data":[],"alerts":[],"error":str(exc)}
+                                "updated_at":now_iso(),"data":[],"alerts":[],"error":str(exc)}
     return {"mode":mode,"source":rows[0].get("source","公开行情数据") if rows else "无",
-            "updated_at":datetime.now(timezone.utc).isoformat(),"data":rows,"alerts":make_alerts(rows),
-            "disclaimer":"板块资金净流入为行情平台按成交规则估算的数据，并非交易所公布的真实账户资金；概念板块本次最多抓取配置数量，板块之间可能重叠，仅供参考。"}
+            "updated_at":now_iso(),"data":rows,"alerts":make_alerts(rows),
+            "disclaimer":"板块资金净流入为行情平台按成交规则估算的数据，并非交易所公布的真实账户资金；概念板块本次最多抓取配置数量，板块之间可能重叠，仅供参考。",
+            "history_saved": mode == "live"}
+
+@app.get("/api/analysis")
+def analysis(type: str = Query("industry", pattern="^(industry|concept)$")):
+    # 优先使用已有缓存，避免分析页额外重复请求上游。
+    rows = CACHE[type]
+    mode = "cache"
+    if not rows:
+        response = sectors(type)
+        rows = response.get("data", [])
+        mode = response.get("mode", "unavailable")
+    if not rows:
+        return {"mode":"unavailable","type":type,"data":[],"message":"当前没有可分析的真实行情数据。"}
+    return {"mode":mode,"type":type,"data":build_analysis(type, rows),
+            "message":"评分为规则化观察指标，不是收益预测或买卖建议。历史不足3次真实快照的板块会显示“历史积累中”。"}
+
+@app.get("/api/history")
+def history(type: str = Query("industry", pattern="^(industry|concept)$"),
+            name: str = Query(..., min_length=1, max_length=80),
+            limit: int = Query(20, ge=1, le=100)):
+    rows = history_rows(type, name, limit)
+    return {"type":type,"name":name,"count":len(rows),"data":rows,
+            "history_status":"ready" if len(rows)>=3 else "insufficient_history"}
 
 @app.get("/")
 def home():
