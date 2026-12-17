@@ -51,6 +51,27 @@ function renderTrend(){
   return '<div class="trend-row"><div class="trend-head"><b>'+esc(x.name)+'</b><strong class="'+(Number(x.flow)>0?'up':'down')+'">评分 '+score+' · '+fmt(x.flow)+'</strong></div><div class="meta">'+streak+' · 历史快照 '+(x.history_count??0)+' 条</div><div class="bar"><span style="width:'+Math.min(100,Number(score)||0)+'%;background:'+(Number(score)>=65?'#f87171':'#60a5fa')+'"></span></div><div class="meta">'+esc((x.signals||[]).join(" · ")||"暂无明确异动信号")+'</div></div>';
  }).join("")||'<div class="empty">暂无数据</div>';
  $("trendNote").textContent=analysisData.length?"板块评分综合单次资金、涨跌方向及历史连续性；历史不足3次独立快照时不会判定连续流入/流出。":"分析接口暂不可用，当前仅展示原始快照排序。";
+ loadResonance();
+}
+
+async function loadResonance(){
+ const box=$("resonanceList");
+ if(!box) return;
+ box.innerHTML='<div class="empty">正在获取板块成分股及个股资金排名…</div>';
+ try{
+  const type=localStorage.getItem("sectorType")||"industry";
+  const r=await fetch("/api/resonance?type="+encodeURIComponent(type),{cache:"no-store"});
+  const j=await r.json();
+  if(j.mode==="unavailable") throw new Error(j.message||"共振接口暂不可用");
+  const groups=Array.isArray(j.data)?j.data:[];
+  if(!groups.length){box.innerHTML='<div class="empty">当前没有符合条件的正向资金共振板块。</div>';return;}
+  box.innerHTML=groups.map(g=>{
+   const stocks=(g.stocks||[]).map(s=>'<div class="res-stock"><span>'+esc(s.name)+' <small>'+esc(s.code)+'</small></span><strong class="up">'+fmt(s.flow)+'</strong><em>'+(Number(s.change)>0?'+':'')+Number(s.change||0).toFixed(2)+'%</em></div>').join("");
+   return '<div class="res-group"><div class="trend-head"><b>'+esc(g.sector)+'</b><strong class="up">板块 '+fmt(g.sector_flow)+'</strong></div><div class="meta">匹配到 '+(g.stock_count||0)+' 只正向资金成分股</div>'+(stocks||'<div class="empty">暂无成分股资金正向匹配</div>')+'</div>';
+  }).join("");
+ }catch(e){
+  box.innerHTML='<div class="empty">共振数据暂不可用：'+esc(e.message||e)+'</div>';
+ }
 }
 function renderSettings(){
  $("refreshSelect").value=localStorage.getItem("refreshSeconds")||"60";
